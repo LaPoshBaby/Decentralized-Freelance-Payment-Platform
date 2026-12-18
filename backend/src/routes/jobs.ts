@@ -22,6 +22,7 @@ import { Prisma } from "@prisma/client";
 import { config } from "../config";
 import { prisma } from "../db";
 import { withTransactionRetry } from "../lib/transactionRetry";
+import type { DeliverableStatus } from "@prisma/client";
 import { requireAuth, optionalAuth } from "../middleware/auth";
 import { validate } from "../middleware/validate";
 import { idempotency } from "../middleware/idempotency";
@@ -38,20 +39,21 @@ import {
   createJobSchema,
   createProposalSchema,
   createDeliverableSchema,
+  replaceDeliverableSchema,
   assignJobSchema,
   listJobsQuerySchema,
 } from "../lib/schemas";
+import {
+  createMilestoneDeliverable,
+  listMilestoneDeliverables,
+  replaceMilestoneDeliverable,
+  resolveMilestoneByJobIndex,
+  type DeliverableInput,
+  type ReplaceDeliverableInput,
+} from "../lib/deliverables";
 import { isSkillTag, SKILL_TAGS, SKILL_TAG_SLUGS } from "../lib/tags";
 import { isListed, parseList } from "../lib/access";
 import { sanitizedTextSchema } from "../lib/sanitizeSchema";
-import { getArbitratorPanel } from "../lib/arbitratorPanel";
-import {
-  MAX_DELIVERABLE_BYTES,
-  buildContentAddressedKey,
-  fromBlobUri,
-  getBlobStorage,
-  toBlobUri,
-} from "../lib/blobStorage";
 import { notifyProposalSubmitted, notifyJobAssigned } from "../lib/notifications";
 
 export const jobsRouter = Router();
@@ -380,8 +382,12 @@ jobsRouter.get("/:id", optionalAuth, async (req, res, next) => {
         milestones: {
           include: {
             deliverables: {
-              include: { uploadedBy: true },
-              orderBy: { createdAt: "desc" },
+              include: {
+                uploadedBy: true,
+                replaces: { select: { id: true, version: true, fileName: true } },
+                replacedBy: { select: { id: true, version: true, fileName: true, createdAt: true } },
+              },
+              orderBy: [{ version: "desc" }, { createdAt: "desc" }],
             },
           },
           orderBy: { index: "asc" },
@@ -391,7 +397,7 @@ jobsRouter.get("/:id", optionalAuth, async (req, res, next) => {
         // PENDING rows are intents whose transaction was built but not confirmed;
         // they must not appear on a job either (#32).
         disputes: { where: { onChainId: { not: null } }, orderBy: { createdAt: "asc" } },
-        ratings: true,
+        ratings: { where: { status: "CONFIRMED" } },
         proposals: { include: { freelancer: true }, orderBy: { createdAt: "desc" } },
       },
     });
@@ -638,66 +644,43 @@ jobsRouter.post(
   async (req, res, next) => {
     try {
       const milestoneIndex = parseInt(req.params.index, 10);
-      if (isNaN(milestoneIndex)) throw new AppError(400, "Invalid milestone index");
-
-      const job = await prisma.job.findUnique({
-        where: { id: req.params.jobId },
-        include: { freelancer: true },
-      });
-      if (!job) throw new AppError(404, "Job not found");
-
-      if (job.freelancer?.stellarAddress !== res.locals.stellarAddress) {
-        throw new AppError(403, "Only the assigned freelancer can attach deliverables to this milestone");
-      }
-
-      const milestone = await prisma.milestone.findFirst({
-        where: { jobId: job.id, index: milestoneIndex },
-      });
-      if (!milestone) throw new AppError(404, "Milestone not found");
-
-      if (milestone.status === "RELEASED") {
-        throw new AppError(400, "Cannot attach deliverables to an already released milestone");
-      }
-
-      const user = await prisma.user.upsert({
-        where: { stellarAddress: res.locals.stellarAddress },
-        create: { stellarAddress: res.locals.stellarAddress },
-        update: {},
+      const { job, milestone } = await resolveMilestoneByJobIndex(
+        req.params.jobId,
+        milestoneIndex,
+      );
+      const deliverable = await createMilestoneDeliverable({
+        job,
+        milestone,
+        callerAddress: res.locals.stellarAddress,
+        input: req.body as DeliverableInput,
       });
 
-      const { fileName, fileUrl, fileSize, fileType, description } = req.body as {
-        fileName: string;
-        fileUrl: string;
-        fileSize?: number;
-        fileType?: string;
-        description?: string;
-      };
+      res.status(201).json(deliverable);
+    } catch (err) {
+      next(err);
+    }
+  },
+);
 
-      let persistedFileUrl = fileUrl;
-      let persistedFileSize = fileSize;
-      let persistedFileType = fileType;
-      let storedBlobKey: string | null = null;
-
-      if (fileUrl.startsWith("data:")) {
-        const comma = fileUrl.indexOf(",");
-        if (comma < 0) throw new AppError(400, "Invalid data URL");
-        const meta = fileUrl.slice(5, comma);
-        const payload = fileUrl.slice(comma + 1);
-        const parts = meta.split(";");
-        const mime = parts[0] || fileType || "application/octet-stream";
-        const buffer = parts.includes("base64")
-          ? Buffer.from(payload, "base64")
-          : Buffer.from(decodeURIComponent(payload), "utf8");
-        if (buffer.length > MAX_DELIVERABLE_BYTES) {
-          throw new AppError(413, "Deliverable exceeds the 10 MB limit");
-        }
-        const { key } = buildContentAddressedKey(`deliverables/${milestone.id}`, buffer);
-        const stored = await getBlobStorage().put(key, buffer, mime);
-        storedBlobKey = stored.key;
-        persistedFileUrl = toBlobUri(stored.key);
-        persistedFileSize = stored.size;
-        persistedFileType = stored.contentType;
-      }
+// POST /api/jobs/:jobId/milestones/:index/deliverables/:deliverableId/replace
+jobsRouter.post(
+  "/:jobId/milestones/:index/deliverables/:deliverableId/replace",
+  requireAuth,
+  validate(replaceDeliverableSchema),
+  async (req, res, next) => {
+    try {
+      const milestoneIndex = parseInt(req.params.index, 10);
+      const { job, milestone } = await resolveMilestoneByJobIndex(
+        req.params.jobId,
+        milestoneIndex,
+      );
+      const deliverable = await replaceMilestoneDeliverable({
+        job,
+        milestone,
+        deliverableId: req.params.deliverableId,
+        callerAddress: res.locals.stellarAddress,
+        input: req.body as ReplaceDeliverableInput,
+      });
 
       let deliverable;
       try {
@@ -744,31 +727,21 @@ jobsRouter.post(
 jobsRouter.get("/:jobId/milestones/:index/deliverables", requireAuth, async (req, res, next) => {
   try {
     const milestoneIndex = parseInt(req.params.index, 10);
-    if (isNaN(milestoneIndex)) throw new AppError(400, "Invalid milestone index");
+    const { job, milestone } = await resolveMilestoneByJobIndex(
+      req.params.jobId,
+      milestoneIndex,
+      res.locals.stellarAddress,
+    );
+    const statusParam =
+      req.query.status === "CURRENT" || req.query.status === "SUPERSEDED"
+        ? (req.query.status as DeliverableStatus)
+        : undefined;
 
-    const job = await prisma.job.findUnique({
-      where: { id: req.params.jobId },
-      include: { client: true, freelancer: true },
-    });
-    if (!job) throw new AppError(404, "Job not found");
-
-    const stellarAddress = res.locals.stellarAddress;
-    const isParticipant =
-      job.client?.stellarAddress === stellarAddress ||
-      job.freelancer?.stellarAddress === stellarAddress;
-    if (!isParticipant && !isListed(stellarAddress, await getArbitratorPanel())) {
-      throw new AppError(403, "Access denied: you must be the client, freelancer, or arbitrator");
-    }
-
-    const milestone = await prisma.milestone.findFirst({
-      where: { jobId: job.id, index: milestoneIndex },
-    });
-    if (!milestone) throw new AppError(404, "Milestone not found");
-
-    const deliverables = await prisma.deliverable.findMany({
-      where: { milestoneId: milestone.id },
-      include: { uploadedBy: true },
-      orderBy: { createdAt: "desc" },
+    const deliverables = await listMilestoneDeliverables({
+      job,
+      milestone,
+      callerAddress: res.locals.stellarAddress,
+      status: statusParam,
     });
 
     res.json(
